@@ -1,7 +1,7 @@
 from decimal import Decimal
 import time
 
-from .base import BaseWebSocket
+from base import BaseWebSocket
 
 
 class BinanceWebSocket(BaseWebSocket):

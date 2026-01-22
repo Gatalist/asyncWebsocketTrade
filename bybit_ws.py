@@ -1,7 +1,10 @@
 from decimal import Decimal
 import time
 
-from .base import BaseWebSocket
+from base import BaseWebSocket
+from logger import get_logger
+
+logging = get_logger(__name__)
 
 
 class BybitWebSocket(BaseWebSocket):
@@ -51,6 +54,7 @@ class BybitWebSocket(BaseWebSocket):
         if len(klines) == 2:
             close_kline = klines[0]
             # print(f"###  {symbol=} streem_kline={close_kline['t']} save_kline={self.klines[symbol]['kline']['t']}")
+            # logging.info("[work_queue] START", extra={"robots": robot_ids, "timeframe": timeframe, "minute": current_minute})
             await self.update_cache_kline(symbol=symbol, kline=close_kline)
 
     @staticmethod

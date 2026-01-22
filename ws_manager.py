@@ -1,10 +1,11 @@
 import time
 import asyncio
-from queue import Queue
 import websockets
+from binance_ws import BinanceWebSocket
+from bybit_ws import BybitWebSocket
+from logger import get_logger
 
-from .binance_ws import BinanceWebSocket
-from .bybit_ws import BybitWebSocket
+logging  = get_logger(__name__)
 
 
 class WebSocketManager:
@@ -13,9 +14,29 @@ class WebSocketManager:
         self.klines_cache = klines_cache
         self.db = database
         self.active_tasks = []
-        self.queue = Queue()
+        # self.queue = Queue()
+        self.queue = asyncio.Queue()
         self.max_subscribe_on_stream = 8  # max 8 subscribe on 1 socket
         self.time_restart_sockets = 50 * 60  # 50 min
+
+    @staticmethod
+    async def periodic_task(interval: int, coro, stop_event: asyncio.Event):
+        task_name = coro.__name__
+        # logging.info(f"Periodic task [{task_name}] STARTED")
+
+        while not stop_event.is_set():
+            try:
+                # logging.info(f"Periodic task [{task_name}] ITERATION")
+                await coro()
+            except asyncio.CancelledError:
+                logging.info(f"Periodic task [{task_name}] CANCELLED")
+                break
+            except Exception as e:
+                logging.exception(f"Periodic task [{task_name}] ERROR : {e}")
+
+            await asyncio.sleep(interval)
+
+        logging.info(f"Periodic task [{task_name}] STOPPED")
 
     @staticmethod
     async def match_endpoint(eapi_name: str) -> tuple:
@@ -44,8 +65,9 @@ class WebSocketManager:
         eapi_name = eapi.get("name")
         if not self.active_eapi.get(eapi_name):
             client = await self.create_client(eapi=eapi)
-            self.active_eapi[eapi_name] = {}
-            self.active_eapi[eapi_name][client.client_name] = client
+            self.active_eapi[eapi_name] = {
+                client.client_name: client
+            }
 
         stream_symbols = await self.get_client_symbols_list_in_sockets(eapi_name)
         for symbol in symbols:
@@ -94,62 +116,51 @@ class WebSocketManager:
             await self.create_client(eapi)
             raise ValueError(f"[WSManager] Failed to create a socket connection: {eapi_name}")
 
-    async def ping_loop(self, time_sleep: int):
-        while True:
-            await asyncio.sleep(time_sleep)
-            if self.active_eapi:
-                for eapi in self.active_eapi.keys():
-                    ws_clients = self.active_eapi[eapi].items()
-                    if ws_clients:
-                        for name, socket in ws_clients:
-                            current_time = time.time()
-                            time_difference = current_time - socket.last_ping
-                            if time_difference > socket.ping_interval and socket.stop_ping == False:
-                                socket.last_ping = current_time
-                                try:
-                                    await socket.send_ping()
-                                except websockets.ConnectionClosedError as e:
-                                    print(f"[WSManager] Connection closed while sending ping: {e}")
-            #         else:
-            #             pass
-            #             print(f"======== Not active Sockets ========")
-            # else:
-            #     pass
-            #     print(f"======== Not active EAPI ========")
+    async def ping_loop(self):
+        if self.active_eapi:
+            for eapi in self.active_eapi.keys():
+                ws_clients = self.active_eapi[eapi].items()
+                if ws_clients:
+                    for name, socket in ws_clients:
+                        current_time = time.time()
+                        time_difference = current_time - socket.last_ping
+                        if time_difference > socket.ping_interval and socket.stop_ping == False:
+                            socket.last_ping = current_time
+                            try:
+                                await socket.send_ping()
+                            except websockets.ConnectionClosedError as e:
+                                print(f"[WSManager] Connection closed while sending ping: {e}")
+        #         else:
+        #             pass
+        #             print(f"======== Not active Sockets ========")
+        # else:
+        #     pass
+        #     print(f"======== Not active EAPI ========")
 
-    async def monitor_closed_sockets(self, time_sleep: int):
-        is_actual = True
-        while True:
-            await asyncio.sleep(time_sleep)
-            if self.active_eapi:
-                for eapi_name, ws_client in self.active_eapi.items():
-                    for client_name, client in ws_client.items():
-                        if client.running is False:
-                            eapi = {"id": client.eapi_id, "name": eapi_name}
-                            symbols = await client.check_active_symbol()
-                            client.symbols = []
-                            await client.stop()
-                            self.active_eapi[eapi_name].pop(client_name, None)
+    async def monitor_closed_sockets(self):
+        if self.active_eapi:
+            for eapi_name, ws_client in list(self.active_eapi.items()):
+                for client_name, client in list(ws_client.items()):
+                    if client.running is False:
+                        eapi = {"id": client.eapi_id, "name": eapi_name}
+                        symbols = await client.check_active_symbol()
+                        client.symbols = []
+                        await client.stop()
+                        self.active_eapi[eapi_name].pop(client_name, None)
 
-                            if symbols and client.reconnect:
-                                self.queue.put(
-                                    {"eapi": eapi, "symbols": symbols}
-                                )
+                        if symbols and client.reconnect:
+                            await self.queue.put(
+                                {"eapi": eapi, "symbols": symbols}
+                            )
 
-                            for task in self.active_tasks:
-                                task_name = task.get_name()
-                                if task_name == str(client_name):
-                                    if not task.done():
-                                        task.cancel()
-                                    self.active_tasks.remove(task)
-                                    print(f"[WSManager] Task removed: {task_name=}")
+                        for task in self.active_tasks:
+                            task_name = task.get_name()
+                            if task_name == str(client_name):
+                                if not task.done():
+                                    task.cancel()
+                                self.active_tasks.remove(task)
+                                print(f"[WSManager] Task removed: {task_name=}")
 
-                            is_actual = False
-                            break
-
-                    if not is_actual:
-                        break
-            is_actual = True
 
     async def close_all_sockets(self):
         if self.active_eapi:
@@ -159,36 +170,27 @@ class WebSocketManager:
                         socket.running = False
                         socket.reconnect = False
 
-    async def reconnect_eapis_sockets(self, time_sleep: int):
-        while True:
-            await asyncio.sleep(time_sleep)
-            if self.active_eapi:
-                for eapi_name in self.active_eapi:
-                    if ws_clients := self.active_eapi.get(eapi_name):
-                        for client_name, client in ws_clients.items():
-                            current_time = time.time()
-                            time_difference = current_time - client.created_time
-                            # print("time_difference=", time_difference)
-                            if time_difference > self.time_restart_sockets and client.stop_ping == False:
-                                # print("time_difference 2 =", time_difference)
-                                client.running = False
-                                print(f"[[ WSManager ]] Reconnect client: {client_name=} {client.eapi_name}")
+    async def reconnect_eapis_sockets(self):
+        if self.active_eapi:
+            for eapi_name in self.active_eapi:
+                if ws_clients := self.active_eapi.get(eapi_name):
+                    for client_name, client in ws_clients.items():
+                        current_time = time.time()
+                        time_difference = current_time - client.created_time
+                        # print("time_difference=", time_difference)
+                        if time_difference > self.time_restart_sockets and client.stop_ping == False:
+                            # print("time_difference 2 =", time_difference)
+                            client.running = False
+                            print(f"[[ WSManager ]] Reconnect client: {client_name=} {client.eapi_name}")
 
-    async def out_active_sockets(self, time_sleep: int):
-        while True:
-            await asyncio.sleep(time_sleep)
-            # if self.active_eapi:
-            #     print(f"[WSManager] {self.active_eapi=}")
+    async def out_active_sockets(self):
+        if self.active_eapi:
+            print(f"[ WSManager ][ active_sockets ] {self.active_eapi=}")
 
-    async def run_streams(self):
-        asyncio.create_task(coro=self.ping_loop(time_sleep=4))
-        asyncio.create_task(coro=self.monitor_closed_sockets(time_sleep=2))
-        asyncio.create_task(coro=self.reconnect_eapis_sockets(time_sleep=30))
-        asyncio.create_task(coro=self.out_active_sockets(time_sleep=6))
-
+    async def listen_to_queue(self):
         while True:
-            if not self.queue.empty():
-                data = self.queue.get()
+            data = await self.queue.get()
+            if data:
                 print(f"[WSManager] Processing data from input_queue: {data}")
                 await self.connect_socket_stream(eapi=data["eapi"], symbols=data["symbols"])
 
@@ -200,4 +202,10 @@ class WebSocketManager:
                             task = asyncio.create_task(coro=client.on_message(), name=str(socket_name))
                             self.active_tasks.append(task)
 
-            await asyncio.sleep(0.2)
+    async def run_streams(self, stop_event):
+        asyncio.create_task(coro=self.listen_to_queue())
+
+        asyncio.create_task(self.periodic_task(interval=4, coro=self.ping_loop, stop_event=stop_event))
+        asyncio.create_task(self.periodic_task(interval=2, coro=self.monitor_closed_sockets, stop_event=stop_event))
+        asyncio.create_task(self.periodic_task(interval=10, coro=self.reconnect_eapis_sockets, stop_event=stop_event))
+        asyncio.create_task(self.periodic_task(interval=6, coro=self.out_active_sockets, stop_event=stop_event))
