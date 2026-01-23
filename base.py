@@ -5,7 +5,7 @@ import asyncio
 from websockets.legacy.client import WebSocketClientProtocol
 import time
 import calendar
-
+from enum import Enum
 from logger import get_logger
 
 logging  = get_logger(__name__)
@@ -22,6 +22,15 @@ def timestamp_minutes(utc_offset: int = 0) -> int:
     this_time = time.gmtime()
     return int(calendar.timegm(this_time) - this_time.tm_sec) + utc_offset * 3600
 
+class ColorText(str, Enum):
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    Yellow = "\033[33m"
+    BLUE = "\033[34m",
+    MAGENTA = "\033[35m",
+    CYAN = "\033[36m",
+    RESET = "\033[0m"  # Сброс к исходному цвету
+
 
 class BaseWebSocket:
     def __init__(self, ws_url: str, eapi: dict, klines_cache: dict, database = None):
@@ -36,14 +45,12 @@ class BaseWebSocket:
         self.symbols: list = []
         self.counter_symbol = 0
         self.counter_error = 3
-        self.interval = 1
         self.client: WebSocketClientProtocol | None = None
         self.client_name = int(datetime.now().timestamp())
         self.stop_ping = True
         self.running = False
         self.reconnect = True
         self.task = None
-        print(self.client_name)
 
     def __str__(self):
         return f"Socket_fills={self.counter_symbol}/8 Symbols={self.symbols}"
@@ -52,9 +59,8 @@ class BaseWebSocket:
 
     async def on_open(self):
         """WebSocket notification"""
-        text = await self.print_color("CREATE socket:", "blue")
-        print(text, f"{self.eapi_name=} {self.client_name=}")
-
+        text = self.print_color("CREATE socket:", ColorText.BLUE)
+        logging.info(f"{text} {self.eapi_name=} {self.client_name=}")
     async def connect(self):
         """Create new WebSocket connection"""
         try:
@@ -64,7 +70,7 @@ class BaseWebSocket:
             self.stop_ping = False
             await self.send_ping()
         except Exception as e:
-            print(f"Can't create socket connection: {e}")
+            logging.error(f"Can't create socket connection: {e}")
 
     async def stop(self):
         """Close WebSocket connection"""
@@ -73,8 +79,8 @@ class BaseWebSocket:
         if self.client:
             await self.client.close()
 
-        text = await self.print_color("CLOSE socket:", "blue")
-        print(text, f"{self.eapi_name=} {self.client_name=}")
+        text = self.print_color("CLOSE socket:", ColorText.BLUE)
+        logging.info(f"{text} {self.eapi_name=}, {self.client_name=}")
 
     async def update_cache_kline(self, symbol: str, kline: dict):
         """Update kline in cache and in database"""
@@ -82,10 +88,8 @@ class BaseWebSocket:
             symbol_id = self.klines[symbol]['id']
             format_kline = await self.format_klines_dict(kline)
 
-            text = await self.print_color("Update kline:", "green")
-            print(text, f"eapi_id={self.eapi_id}, "f"eapi_name={self.eapi_name}, "
-                        f"symbol_id={symbol_id}, symbol_name={symbol}, "
-                        f"kline={format_kline}")
+            # text = self.print_color("Update kline:", ColorText.GREEN)
+            # logging.info(f"{text} {self.eapi_id=}, {self.eapi_name}, {symbol_id}, {symbol}, {format_kline}")
 
             if eapi := self.klines_cache.get(self.eapi_id):
                 if eapi.get(symbol_id):
@@ -94,8 +98,6 @@ class BaseWebSocket:
                     if self.db:
                         await self.db.save_klines(exchange_id=self.eapi_id, symbol_id=symbol_id, klines=format_kline)
 
-                # last_kline_in_cache = f"{data_as_short_str(self.klines_cache.get(self.eapi_id).get(symbol_id).klines, 2)}"
-                # print(f"++++ last kline ESKlines: {last_kline_in_cache=}")
                 else:
                     self.running = False
                     await self.check_active_symbol()
@@ -104,9 +106,9 @@ class BaseWebSocket:
                 await self.check_active_symbol()
 
         except Exception as e:
-            print(e)
+            logging.error(f"Error update cline: {e}")
 
-    async def stream_klines(self, symbols: list):
+    async def stream_klines(self, symbols: list, interval: str = None):
         """
         Start stream klines by interval
         """
@@ -118,14 +120,14 @@ class BaseWebSocket:
                 symbol_name = symbol.get("name")
                 symbol_id = symbol.get("id")
                 if not symbol_name in self.symbols:
-                    payload = await self.payload_subscribe_klines(symbol=symbol_name, interval=self.interval)
+                    payload = await self.payload_subscribe_klines(symbol=symbol_name, interval=interval)
                     await self.client.send(json.dumps(payload))
 
-                    text = await self.print_color("ADD symbol in stream: ", "green")
-                    print(text, f"{symbol=} {self.eapi_name=} {self.client_name=}")
+                    text = self.print_color("ADD symbol in stream: ", ColorText.GREEN)
+                    logging.info(f"{text} {symbol=}, {self.eapi_name=} {self.client_name=}")
                     self.klines[symbol_name] = {
                         "id": symbol_id,
-                        "interval": self.interval,
+                        "interval": interval,
                         "name": symbol_name,
                         "kline": None
                     }
@@ -133,78 +135,60 @@ class BaseWebSocket:
                     self.symbols.append(symbol_name)
                     await asyncio.sleep(0.3)
 
-    async def on_message(self):
+    async def streem_messages(self):
         """Receiving message in WebSocket"""
-        text_error = await self.print_color(f"{self.client_name=} {self.eapi_name=} message()", "red")
-        text_warning = await self.print_color(f"{self.client_name=} {self.eapi_name=} message()", "magenta")
+        text_error = self.print_color(f"[ MESSAGE ][ {self.eapi_name} ]", ColorText.RED)
+        text_warning = self.print_color(f"[ MESSAGE ][ {self.eapi_name} ]", ColorText.MAGENTA)
+        text_msg = self.print_color(f"[ MESSAGE ][ {self.eapi_name} ]", ColorText.Yellow)
         try:
             async for message in self.client:
                 if message:
                     json_message = json.loads(message)
-                    # print(f"[[ WS_MESSAGE ]] {self.eapi_name} [{timestamp_now()}]: {json_message}")
-                    if "data" in json_message:
-                        await self.check_update_kline(message=json_message)
-                    else:
-                        if json_message.get("op") == "ping":
-                            continue
-                        if json_message.get("op") == "subscribe":
-                            continue
-                        elif "result" in json_message:
-                            continue
-                        else:
-                            print(text_warning, f"| Error message: {message=}")
+                    logging.info(f"{text_msg} {json_message=}")
+                    await self.read_message(json_message)
                 else:
-                    print(text_warning, f"| Error message: {message=}")
+                    logging.info(f"{text_warning} {message=}")
+
                 await asyncio.sleep(0.2)
+
         except websockets.ConnectionClosed as error:
             self.running = False
-            print(text_error, f"| ConnectionClosed: {error=}")
+            logging.error(f"{text_error} | ConnectionClosed: {error}")
         except Exception as error:
-            print(text_error, f"| Unexpected error: {error=}")
+            self.running = False
+            logging.error(f"{text_error} | Unexpected error: {error}")
 
     async def send_ping(self):
         """Send ping to server to keep the connection"""
-        text = await self.print_color(f"{self.eapi_name=} {self.client_name=} ERROR PING", "red")
+        text = self.print_color(f"{self.eapi_name=} {self.client_name=} ERROR PING", ColorText.RED)
         try:
             if self.client:
-                payload = await self.payload_ping()
-                await self.client.send(json.dumps(payload))
+                await self.client.send(json.dumps(self.payload_ping))
 
-                # text = await self.print_color("PING:", "yellow")
-                # print(text, f"{self.eapi_name=} {self.client_name=}")
+                text = self.print_color("PING:", ColorText.Yellow)
+                # logging.info(f"{text} {self.eapi_name} {self.client_name=}")
         except websockets.ConnectionClosed as error:
-            print(text, f"| ConnectionClosed: {error=}")
+            logging.error(f"{text} | UConnectionClosed: {error}")
         except Exception as error:
-            print(text, f"| Unexpected error: {error=}")
+            logging.error(f"{text} | Unexpected error: {error}")
 
     @staticmethod
-    async def print_color(text: str, color: str = 'red') -> str:
-        colors = {
-            "red": "\033[31m",
-            "green": "\033[32m",
-            "yellow": "\033[33m",
-            "blue": "\033[34m",
-            "magenta": "\033[35m",
-            "cyan": "\033[36m",
-            "reset": "\033[0m"  # Сброс к исходному цвету
-        }
-
-        return f"{colors.get(color)}{text}{colors.get('reset')}"
+    def print_color(text: str, color: ColorText) -> str:
+        return f"{color.value}{text}{ColorText.RESET.value}"
 
     async def check_active_symbol(self) -> list[dict]:
         """
         Get active symbols from cache and compare with current symbols in streem
         """
         new_list = []
-
         cache = self.klines_cache.get(self.eapi_id)
+
         if self.klines and cache:
             eapi_cache_symbols_id = list(self.klines_cache.get(self.eapi_id).keys())
-            print("eapi_cache_symbols_id=", eapi_cache_symbols_id)
+            # logging.info(f"{eapi_cache_symbols_id=}")
             for symbol in await self.get_symbols_dict():
                 symbol_name = symbol.get("name")
                 symbol_id = symbol.get("id")
-                print(symbol)
                 if symbol_id in eapi_cache_symbols_id:
                     new_list.append({"id": symbol_id, "name": symbol_name})
         return new_list
@@ -221,15 +205,15 @@ class BaseWebSocket:
         """needs to be reassigned in child class"""
         pass
 
-    async def payload_ping(self) -> dict:
-        """needs to be reassigned in child class"""
-        pass
-
-    async def check_update_kline(self, message: dict):
+    async def check_update_kline(self, kline: dict, symbol: str):
         """needs to be reassigned in child class"""
         pass
 
     @staticmethod
     async def format_klines_dict(klines: dict, utc_offset: int = 0) -> dict[int, tuple]:
+        """needs to be reassigned in child class"""
+        pass
+
+    async def read_message(self, message: dict) -> dict:
         """needs to be reassigned in child class"""
         pass

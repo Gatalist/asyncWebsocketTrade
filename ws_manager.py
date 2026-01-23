@@ -14,10 +14,23 @@ class WebSocketManager:
         self.klines_cache = klines_cache
         self.db = database
         self.active_tasks = []
-        # self.queue = Queue()
         self.queue = asyncio.Queue()
-        self.max_subscribe_on_stream = 8  # max 8 subscribe on 1 socket
+        self.max_subscribe_on_socket = 8  # max 8 subscribe on 1 socket
         self.time_restart_sockets = 50 * 60  # 50 min
+
+        self.ENDPOINTS = {
+            # Binance
+            "Binance futures": (True, False),
+            "Binance futures testnet": (True, True),
+            "Binance spot": (False, False),
+            "Binance spot testnet": (False, True),
+
+            # Bybit
+            "Bybit futures": (True, False),
+            "Bybit futures testnet": (True, True),
+            "Bybit spot": (False, False),
+            "Bybit spot testnet": (False, True),
+        }
 
     @staticmethod
     async def periodic_task(interval: int, coro, stop_event: asyncio.Event):
@@ -38,30 +51,16 @@ class WebSocketManager:
 
         logging.info(f"Periodic task [{task_name}] STOPPED")
 
-    @staticmethod
-    async def match_endpoint(eapi_name: str) -> tuple:
-        """return: futures=True, testnet=False"""
-        if eapi_name.startswith("Binance"):
-            if eapi_name == "Binance futures":
-                return True, False
-            elif eapi_name == "Binance futures testnet":
-                return True, True
-            elif eapi_name == "Binance spot":
-                return False, False
-            elif eapi_name == "Binance spot testnet":
-                return False, True
+    def match_endpoint(self, eapi_name: str) -> tuple[bool, bool]:
+        """
+        return: (is_futures, is_testnet)
+        """
+        try:
+            return self.ENDPOINTS[eapi_name]
+        except KeyError:
+            raise ValueError(f"Unknown exchange api name: {eapi_name}")
 
-        elif eapi_name.startswith("Bybit"):
-            if eapi_name == "Bybit futures":
-                return True, False
-            elif eapi_name == "Bybit futures testnet":
-                return True, True
-            elif eapi_name == "Bybit spot":
-                return False, False
-            elif eapi_name == "Bybit spot testnet":
-                return False, True
-
-    async def connect_socket_stream(self, eapi: dict, symbols: list[dict]):
+    async def connect_socket_stream(self, eapi: dict, symbols: list[dict], interval: str):
         eapi_name = eapi.get("name")
         if not self.active_eapi.get(eapi_name):
             client = await self.create_client(eapi=eapi)
@@ -72,14 +71,14 @@ class WebSocketManager:
         stream_symbols = await self.get_client_symbols_list_in_sockets(eapi_name)
         for symbol in symbols:
             if not symbol["name"] in stream_symbols:
-                unfilled_sockets = await self.get_eapi_unfilled_sockets(eapi_name)
+                unfilled_sockets = self.get_eapi_unfilled_sockets(eapi_name)
                 if unfilled_sockets:
                     new_client = self.active_eapi[eapi_name][unfilled_sockets[0]]
                 else:
                     new_client = await self.create_client(eapi=eapi)
                     self.active_eapi[eapi_name][new_client.client_name] = new_client
 
-                await new_client.stream_klines(symbols=[symbol])
+                await new_client.stream_klines(symbols=[symbol], interval=interval)
 
     async def get_client_symbols_list_in_sockets(self, eapi_name: str) -> list[str]:
         if eapis := self.active_eapi.get(eapi_name):
@@ -89,17 +88,17 @@ class WebSocketManager:
                     symbols.extend(self.active_eapi[eapi_name][client_name].symbols)
             return symbols
 
-    async def get_eapi_unfilled_sockets(self, eapi_name):
+    def get_eapi_unfilled_sockets(self, eapi_name):
         unfilled = []
         if eapi := self.active_eapi.get(eapi_name):
             for client_name, ws_client in eapi.items():
-                if ws_client.counter_symbol < self.max_subscribe_on_stream and ws_client.running:
+                if ws_client.counter_symbol < self.max_subscribe_on_socket and ws_client.running:
                     unfilled.append(client_name)
         return unfilled
 
     async def create_client(self, eapi: dict):
         eapi_name = eapi.get("name")
-        futures, test = await self.match_endpoint(eapi_name)
+        futures, test = self.match_endpoint(eapi_name)
         if eapi_name.startswith("Binance"):
             client = BinanceWebSocket(
                 eapi=eapi, futures=futures, testnet=test, klines_cache=self.klines_cache, database=self.db)
@@ -112,9 +111,8 @@ class WebSocketManager:
         if client:
             await client.connect()
             return client
-        else:
-            await self.create_client(eapi)
-            raise ValueError(f"[WSManager] Failed to create a socket connection: {eapi_name}")
+
+        raise ValueError(f"[WSManager] Failed to create a socket connection: {eapi_name}")
 
     async def ping_loop(self):
         if self.active_eapi:
@@ -161,7 +159,6 @@ class WebSocketManager:
                                 self.active_tasks.remove(task)
                                 print(f"[WSManager] Task removed: {task_name=}")
 
-
     async def close_all_sockets(self):
         if self.active_eapi:
             for eapi_name in self.active_eapi:
@@ -192,14 +189,14 @@ class WebSocketManager:
             data = await self.queue.get()
             if data:
                 print(f"[WSManager] Processing data from input_queue: {data}")
-                await self.connect_socket_stream(eapi=data["eapi"], symbols=data["symbols"])
+                await self.connect_socket_stream(eapi=data.get("eapi"), symbols=data.get("symbols"), interval=data.get("interval"))
 
             if self.active_eapi:
                 for eapi_name, socket in self.active_eapi.items():
                     for socket_name, client in socket.items():
                         if client.task is None and client.running:
                             client.task = True
-                            task = asyncio.create_task(coro=client.on_message(), name=str(socket_name))
+                            task = asyncio.create_task(coro=client.streem_messages(), name=str(socket_name))
                             self.active_tasks.append(task)
 
     async def run_streams(self, stop_event):
@@ -208,4 +205,4 @@ class WebSocketManager:
         asyncio.create_task(self.periodic_task(interval=4, coro=self.ping_loop, stop_event=stop_event))
         asyncio.create_task(self.periodic_task(interval=2, coro=self.monitor_closed_sockets, stop_event=stop_event))
         asyncio.create_task(self.periodic_task(interval=10, coro=self.reconnect_eapis_sockets, stop_event=stop_event))
-        asyncio.create_task(self.periodic_task(interval=6, coro=self.out_active_sockets, stop_event=stop_event))
+        # asyncio.create_task(self.periodic_task(interval=6, coro=self.out_active_sockets, stop_event=stop_event))

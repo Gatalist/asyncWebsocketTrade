@@ -1,7 +1,7 @@
 from decimal import Decimal
 import time
 
-from base import BaseWebSocket
+from base import BaseWebSocket, ColorText
 from logger import get_logger
 
 logging = get_logger(__name__)
@@ -32,30 +32,41 @@ class BybitWebSocket(BaseWebSocket):
         self.ping_interval = 14
         self.last_ping: time = time.time()
         self.created_time: time = time.time()
+        self.base_interval = "1"
+        self.payload_ping = {"op": "ping"}
+
+    @staticmethod
+    def replace_interval(interval: str):
+        number, string = interval.split(" ")
+        if string == "m":
+            return number
+        elif string == "h":
+            return 60 * int(number)
+        elif string == "d":
+            return 60 * 24 * int(number)
+        elif string == "w":
+            return 60 * 24 * 7 * int(number)
 
     async def payload_subscribe_klines(self, symbol: str, interval: str) -> dict:
+        _interval = self.replace_interval(interval) if interval else self.base_interval
         return {
             "op": "subscribe",
-            "args": [f"kline.{interval}.{symbol}"],
+            "args": [f"kline.{_interval}.{symbol}"],
         }
 
-    async def payload_ping(self) -> dict:
-        return {
-            "op": "ping"
-        }
+    async def read_message(self, message: dict):
+        if "data" in message:
+            _topic, _time, _symbol = message["topic"].split(".")
+            await self.check_update_kline(kline=message["data"], symbol=_symbol)
 
-    async def check_update_kline(self, message: dict):
+
+    async def check_update_kline(self, kline: dict, symbol: str):
         """
         Check if the received message a new kline
         """
-        # print(f"check_update_kline: {kline=}")
-        symbol = message.get("topic").split("kline.1.")[1]
-        klines = message.get("data")
-        if len(klines) == 2:
-            close_kline = klines[0]
-            # print(f"###  {symbol=} streem_kline={close_kline['t']} save_kline={self.klines[symbol]['kline']['t']}")
-            # logging.info("[work_queue] START", extra={"robots": robot_ids, "timeframe": timeframe, "minute": current_minute})
-            await self.update_cache_kline(symbol=symbol, kline=close_kline)
+        kline = kline[0]
+        if kline["confirm"] is True:
+            await self.update_cache_kline(symbol=symbol, kline=kline)
 
     @staticmethod
     async def format_klines_dict(klines: dict, utc_offset: int = 0) -> dict[int, tuple]:

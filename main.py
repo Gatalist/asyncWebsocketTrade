@@ -13,10 +13,17 @@ class KlineData:
 
 
 async def main():
+    # _exchange_id = 9
+    # _eapi_name = "Bybit futures testnet"
+    # _symbol_id = 7230
+    # _symbol_name = "LINKUSDT"
+    # _interval = "1 m"
+
     _exchange_id = 9
-    _eapi_name = "Bybit futures testnet"
-    _symbol_id = 7230
-    _symbol_name = "LINKUSDT"
+    _eapi_name = "Binance futures testnet"
+    _symbol_id = 666
+    _symbol_name = "XRPUSDT"
+    # _interval = "1 m"
 
     klines_cache = {_exchange_id: {_symbol_id: KlineData()}}
 
@@ -28,7 +35,9 @@ async def main():
         await asyncio.sleep(3)
         await manager.queue.put(
             {
-                "eapi": {"id": exchange_id, "name": eapi_name}, "symbols": [{"id": symbol_id, "name": symbol_name}],
+                "eapi": {"id": exchange_id, "name": eapi_name},
+                "symbols": [{"id": symbol_id, "name": symbol_name}],
+                # "interval": _interval
             }
         )
 

@@ -1,8 +1,10 @@
 from decimal import Decimal
 import time
 
-from base import BaseWebSocket
+from base import BaseWebSocket, ColorText
+from logger import get_logger
 
+logging  = get_logger(__name__)
 
 class BinanceWebSocket(BaseWebSocket):
     endpoint = {
@@ -30,33 +32,42 @@ class BinanceWebSocket(BaseWebSocket):
         self.last_ping: time = time.time()
         self.created_time: time = time.time()
 
+        self.base_interval = "1m"
+        self.allowed_intervals = [
+            "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w", "1M"
+        ]
+
+        self.payload_ping = {"id": 2, "method": "LIST_SUBSCRIPTIONS"}
+
+    @staticmethod
+    def replace_interval(interval: str):
+        _interval = interval.replace(" ", "")
+        return _interval.lower()
+
     async def payload_subscribe_klines(self, symbol: str, interval: str) -> dict:
+        _interval = self.replace_interval(interval) if interval else self.base_interval
         return {
             "method": "SUBSCRIBE",
-            "params": [f"{symbol.lower()}@kline_{interval}m"],
+            "params": [f"{symbol.lower()}@kline_{_interval}"],
             "id": 1
         }
 
-    async def payload_ping(self) -> dict:
-        return {
-            "method": "LIST_SUBSCRIPTIONS",
-            "id": 2
-        }
+    async def read_message(self, message: dict) -> dict:
+        if "data" in message:
+            data = message["data"]
+            symbol = data["s"]
+            kline = data["k"]
+            await self.check_update_kline(kline=kline, symbol=symbol)
 
-    async def check_update_kline(self, message: dict):
+    async def check_update_kline(self, kline: dict, symbol: str):
         """
         Check if the received message a new kline
         """
-        data = message["data"]
-        symbol = data["s"]
-        kline = data["k"]
-        if symbol_kline := self.klines[symbol]:
-            if symbol_kline["kline"]:
-                # print(f"###  {symbol=} streem_kline={kline['t']} save_kline={self.klines[symbol]['kline']['t']}")
-                if kline["t"] > self.klines[symbol]["kline"]["t"]:
-                    close_kline = self.klines[symbol]["kline"]
-                    await self.update_cache_kline(symbol=symbol, kline=close_kline)
-            self.klines[symbol]["kline"] = kline
+        print()
+        print(kline['x'])
+        print()
+        if kline['x'] is True:
+            await self.update_cache_kline(symbol=symbol, kline=kline)
 
     @staticmethod
     async def format_klines_dict(klines: dict, utc_offset: int = 0) -> dict[int, tuple]:
